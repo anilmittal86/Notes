@@ -1,0 +1,143 @@
+:root {
+  --bg: #f8f6f2;
+  --bg-sidebar: #f2efe9;
+  --bg-elevated: #ffffff;
+  --bg-subtle: #ede8df;
+  --bg-hover: rgba(28, 25, 23, 0.045);
+  --bg-active: rgba(154, 77, 46, 0.11);
+
+  --ink: #1b1917;
+  --ink-secondary: #57524b;
+  --ink-muted: #847c72;
+
+  --border: #e4ddd2;
+  --border-strong: #d1c7b8;
+
+  --accent: #9a4d2e;
+  --accent-hover: #7f3d22;
+  --accent-soft: rgba(154, 77, 46, 0.1);
+
+  --public-ink: #1e5f3d;
+  --public-bg: #e5f3eb;
+  --public-border: #bddcc9;
+
+  --private-ink: #635c54;
+  --private-bg: #ece7de;
+  --private-border: #d8d0c3;
+
+  --thought-ink: #2c5570;
+  --thought-bg: #e6f0f6;
+  --idea-ink: #8c5915;
+  --idea-bg: #f9eed9;
+  --dream-ink: #5a447d;
+  --dream-bg: #eee8f8;
+
+  --danger: #b43232;
+  --danger-bg: rgba(180, 50, 50, 0.08);
+
+  --shadow-xs: 0 1px 2px rgba(24, 21, 18, 0.04);
+  --shadow-sm: 0 2px 8px rgba(24, 21, 18, 0.06);
+  --shadow-lg: 0 20px 50px rgba(20, 17, 15, 0.16);
+
+  --font-serif: 'Newsreader Variable', Georgia, 'Times New Roman', serif;
+  --font-sans: 'Inter Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono Variable', ui-monospace, Consolas, monospace;
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+}
+
+[data-theme='dark'] {
+  --bg: #141311;
+  --bg-sidebar: #181714;
+  --bg-elevated: #1e1c19;
+  --bg-subtle: #25221e;
+  --bg-hover: rgba(237, 233, 226, 0.055);
+  --bg-active: rgba(212, 137, 106, 0.14);
+
+  --ink: #ede9e2;
+  --ink-secondary: #aca499;
+  --ink-muted: #797167;
+
+  --border: #2a2722;
+  --border-strong: #3b362f;
+
+  --accent: #d4896a;
+  --accent-hover: #e39d7f;
+  --accent-soft: rgba(212, 137, 106, 0.15);
+
+  --public-ink: #7bc79b;
+  --public-bg: rgba(66, 145, 98, 0.17);
+  --public-border: rgba(123, 199, 155, 0.28);
+
+  --private-ink: #aba399;
+  --private-bg: #25231f;
+  --private-border: #3a3630;
+
+  --thought-ink: #8ec0dc;
+  --thought-bg: rgba(74, 135, 172, 0.18);
+  --idea-ink: #e4b976;
+  --idea-bg: rgba(199, 145, 62, 0.18);
+  --dream-ink: #c1aee7;
+  --dream-bg: rgba(139, 110, 196, 0.18);
+
+  --danger: #e47474;
+  --danger-bg: rgba(228, 116, 116, 0.12);
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-sm: 0 4px 12px rgba(0, 0, 0, 0.35);
+  --shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.55);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  overflow: hidden;
+  font-size: 15px;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+/* Custom sleek scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ink-muted);
+}

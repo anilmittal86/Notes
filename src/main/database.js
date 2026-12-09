@@ -1,0 +1,931 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { computeStats } = require('../shared/markdown');
+const {
+  makeUniqueSlug,
+  normalizeEntryInput,
+  validateEntryFields,
+  normalizeSiteProfile,
+} = require('../shared/validation');
+
+const MAX_REVISIONS_PER_ENTRY = 30;
+
+function createSqliteConnection(dbPath) {
+  const { DatabaseSync } = require('node:sqlite');
+  return new DatabaseSync(dbPath);
+}
+
+class JournalDatabase {
+  constructor(dbPath) {
+    this.dbPath = dbPath;
+    this.db = null;
+    this.ftsAvailable = false;
+    this._txDepth = 0;
+  }
+
+  open() {
+    if (this.db) return this;
+    const dir = path.dirname(this.dbPath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    this.db = createSqliteConnection(this.dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
+    this._migrate();
+    return this;
+  }
+
+  close() {
+    if (this.db) {
+      this.db.close();
+      this.db = null;
+    }
+  }
+
+  _inTransaction(fn) {
+    const depth = this._txDepth;
+    if (depth === 0) {
+      this.db.exec('BEGIN IMMEDIATE');
+    } else {
+      this.db.exec(`SAVEPOINT sp_${depth}`);
+    }
+    this._txDepth += 1;
+    try {
+      const result = fn();
+      this._txDepth -= 1;
+      if (depth === 0) {
+        this.db.exec('COMMIT');
+      } else {
+        this.db.exec(`RELEASE SAVEPOINT sp_${depth}`);
+      }
+      return result;
+    } catch (err) {
+      this._txDepth -= 1;
+      try {
+        if (depth === 0) {
+          this.db.exec('ROLLBACK');
+        } else {
+          this.db.exec(`ROLLBACK TO SAVEPOINT sp_${depth}`);
+          this.db.exec(`RELEASE SAVEPOINT sp_${depth}`);
+        }
+      } catch {
+        // ignore rollback error if already rolled back
+      }
+      throw err;
+    }
+  }
+
+  _migrate() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at TEXT NOT NULL
+      );
+    `);
+
+    const applied = new Set(
+      this.db
+        .prepare('SELECT version FROM schema_migrations')
+        .all()
+        .map((r) => r.version)
+    );
+
+    const migrations = [
+      {
+        version: 1,
+        name: 'initial_schema',
+        up: () => {
+          this.db.exec(`
+            CREATE TABLE IF NOT EXISTS settings (
+              key TEXT PRIMARY KEY,
+              value TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS entries (
+              id TEXT PRIMARY KEY,
+              slug TEXT NOT NULL UNIQUE,
+              type TEXT NOT NULL CHECK(type IN ('blog', 'note')),
+              note_kind TEXT CHECK(note_kind IN ('thought', 'idea', 'dream') OR note_kind IS NULL),
+              visibility TEXT NOT NULL CHECK(visibility IN ('private', 'public')) DEFAULT 'private',
+              status TEXT NOT NULL CHECK(status IN ('active', 'archived', 'trashed')) DEFAULT 'active',
+              pinned INTEGER NOT NULL DEFAULT 0,
+              title TEXT NOT NULL DEFAULT '',
+              content TEXT NOT NULL DEFAULT '',
+              excerpt TEXT NOT NULL DEFAULT '',
+              word_count INTEGER NOT NULL DEFAULT 0,
+              reading_minutes INTEGER NOT NULL DEFAULT 1,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              published_at TEXT,
+              trashed_at TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_entries_status_type_created
+              ON entries(status, type, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_entries_visibility
+              ON entries(visibility, status);
+            CREATE INDEX IF NOT EXISTS idx_entries_pinned
+              ON entries(pinned DESC, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS tags (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              name TEXT NOT NULL UNIQUE
+            );
+
+            CREATE TABLE IF NOT EXISTS entry_tags (
+              entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+              tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+              PRIMARY KEY (entry_id, tag_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_entry_tags_tag ON entry_tags(tag_id);
+
+            CREATE TABLE IF NOT EXISTS entry_revisions (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+              title TEXT NOT NULL,
+              content TEXT NOT NULL,
+              tags_json TEXT NOT NULL,
+              saved_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_revisions_entry
+              ON entry_revisions(entry_id, id DESC);
+
+            CREATE TABLE IF NOT EXISTS attachments (
+              id TEXT PRIMARY KEY,
+              filename TEXT NOT NULL,
+              mime_type TEXT NOT NULL,
+              byte_size INTEGER NOT NULL,
+              sha256 TEXT NOT NULL,
+              relative_path TEXT NOT NULL,
+              created_at TEXT NOT NULL
+            );
+          `);
+        },
+      },
+      {
+        version: 2,
+        name: 'fts5_index',
+        up: () => {
+          try {
+            this.db.exec(`
+              CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
+                entry_id UNINDEXED,
+                title,
+                content,
+                tags_text,
+                tokenize='unicode61'
+              );
+            `);
+            this.ftsAvailable = true;
+          } catch {
+            this.ftsAvailable = false;
+          }
+        },
+      },
+    ];
+
+    for (const m of migrations) {
+      if (!applied.has(m.version)) {
+        this._inTransaction(() => {
+          m.up();
+          this.db
+            .prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
+            .run(m.version, m.name, new Date().toISOString());
+        });
+      }
+    }
+
+    // Check FTS availability on subsequent opens
+    try {
+      const ftsRow = this.db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='entries_fts'")
+        .get();
+      this.ftsAvailable = Boolean(ftsRow);
+    } catch {
+      this.ftsAvailable = false;
+    }
+
+    this._ensureDefaultSettings();
+  }
+
+  _ensureDefaultSettings() {
+    const defaults = {
+      'site.title': 'Anil Mittal',
+      'site.subtitle': 'Essays, quiet thoughts, and half-remembered dreams.',
+      'site.author': 'Anil Mittal',
+      'auth.lockEnabled': 'true',
+      'auth.autoLockMinutes': '0',
+      'lan.enabled': 'false',
+      'lan.bindHost': '127.0.0.1',
+      'lan.port': '3456',
+    };
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      'INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)'
+    );
+    for (const [k, v] of Object.entries(defaults)) {
+      stmt.run(k, v, now);
+    }
+  }
+
+  getSetting(key, fallback = null) {
+    const row = this.db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
+    return row ? row.value : fallback;
+  }
+
+  setSetting(key, value) {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+      )
+      .run(key, String(value ?? ''), now);
+  }
+
+  getSiteProfile() {
+    return {
+      title: this.getSetting('site.title', 'Anil Mittal'),
+      subtitle: this.getSetting('site.subtitle', 'Essays, quiet thoughts, and half-remembered dreams.'),
+      author: this.getSetting('site.author', 'Anil Mittal'),
+    };
+  }
+
+  setSiteProfile(input) {
+    const clean = normalizeSiteProfile(input, this.getSiteProfile());
+    this._inTransaction(() => {
+      this.setSetting('site.title', clean.title);
+      this.setSetting('site.subtitle', clean.subtitle);
+      this.setSetting('site.author', clean.author);
+    });
+    return clean;
+  }
+
+  _takenSlugs(excludeId = null) {
+    const rows = excludeId
+      ? this.db.prepare('SELECT slug FROM entries WHERE id != ?').all(excludeId)
+      : this.db.prepare('SELECT slug FROM entries').all();
+    return new Set(rows.map((r) => r.slug));
+  }
+
+  _syncTagsForEntry(entryId, tags) {
+    this.db.prepare('DELETE FROM entry_tags WHERE entry_id = ?').run(entryId);
+    if (!tags || tags.length === 0) return;
+
+    const insertTag = this.db.prepare('INSERT OR IGNORE INTO tags (name) VALUES (?)');
+    const getTagId = this.db.prepare('SELECT id FROM tags WHERE name = ?');
+    const linkTag = this.db.prepare('INSERT OR IGNORE INTO entry_tags (entry_id, tag_id) VALUES (?, ?)');
+
+    for (const name of tags) {
+      insertTag.run(name);
+      const row = getTagId.get(name);
+      if (row) {
+        linkTag.run(entryId, row.id);
+      }
+    }
+  }
+
+  _syncFtsForEntry(entryId, title, content, tags) {
+    if (!this.ftsAvailable) return;
+    this.db.prepare('DELETE FROM entries_fts WHERE entry_id = ?').run(entryId);
+    this.db
+      .prepare('INSERT INTO entries_fts (entry_id, title, content, tags_text) VALUES (?, ?, ?, ?)')
+      .run(entryId, title || '', content || '', (tags || []).join(' '));
+  }
+
+  _hydrateEntries(rows) {
+    if (!rows.length) return [];
+    const ids = rows.map((r) => r.id);
+    const placeholders = ids.map(() => '?').join(',');
+    const tagRows = this.db
+      .prepare(
+        `SELECT et.entry_id, t.name
+         FROM entry_tags et
+         JOIN tags t ON t.id = et.tag_id
+         WHERE et.entry_id IN (${placeholders})
+         ORDER BY t.name ASC`
+      )
+      .all(...ids);
+
+    const revRows = this.db
+      .prepare(
+        `SELECT entry_id, COUNT(*) AS cnt
+         FROM entry_revisions
+         WHERE entry_id IN (${placeholders})
+         GROUP BY entry_id`
+      )
+      .all(...ids);
+
+    const tagsByEntry = new Map();
+    for (const r of tagRows) {
+      if (!tagsByEntry.has(r.entry_id)) tagsByEntry.set(r.entry_id, []);
+      tagsByEntry.get(r.entry_id).push(r.name);
+    }
+
+    const revByEntry = new Map();
+    for (const r of revRows) {
+      revByEntry.set(r.entry_id, Number(r.cnt));
+    }
+
+    return rows.map((row) => ({
+      id: row.id,
+      slug: row.slug,
+      type: row.type,
+      noteKind: row.note_kind,
+      visibility: row.visibility,
+      status: row.status,
+      pinned: Boolean(row.pinned),
+      title: row.title,
+      content: row.content,
+      excerpt: row.excerpt,
+      wordCount: Number(row.word_count),
+      readingMinutes: Number(row.reading_minutes),
+      tags: tagsByEntry.get(row.id) || [],
+      revisionCount: revByEntry.get(row.id) || 0,
+      snippet: row.snippet || null,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      publishedAt: row.published_at,
+      trashedAt: row.trashed_at,
+    }));
+  }
+
+  _buildFtsQuery(raw) {
+    const tokens = String(raw || '')
+      .trim()
+      .split(/\s+/)
+      .map((t) => t.replace(/["'()*^:]/g, ''))
+      .filter((t) => t.length > 0);
+    if (!tokens.length) return null;
+    return tokens.map((t) => `"${t}"*`).join(' AND ');
+  }
+
+  listEntries(options = {}) {
+    const {
+      type = null,
+      noteKind = null,
+      visibility = null,
+      status = 'active',
+      pinnedOnly = false,
+      tag = null,
+      search = '',
+      sort = 'updated',
+      limit = 500,
+      offset = 0,
+    } = options;
+
+    const where = [];
+    const params = [];
+
+    if (status && status !== 'all') {
+      where.push('e.status = ?');
+      params.push(status);
+    }
+    if (type && type !== 'all') {
+      where.push('e.type = ?');
+      params.push(type);
+    }
+    if (noteKind) {
+      where.push('e.note_kind = ?');
+      params.push(noteKind);
+    }
+    if (visibility && visibility !== 'all') {
+      where.push('e.visibility = ?');
+      params.push(visibility);
+    }
+    if (pinnedOnly) {
+      where.push('e.pinned = 1');
+    }
+    if (tag) {
+      where.push(
+        'EXISTS (SELECT 1 FROM entry_tags et JOIN tags t ON t.id = et.tag_id WHERE et.entry_id = e.id AND t.name = ?)'
+      );
+      params.push(String(tag).trim().toLowerCase());
+    }
+
+    const trimmedSearch = String(search || '').trim();
+    const ftsQuery = trimmedSearch && this.ftsAvailable ? this._buildFtsQuery(trimmedSearch) : null;
+
+    let selectSnippet = 'NULL AS snippet';
+    let joinClause = '';
+
+    if (trimmedSearch) {
+      if (ftsQuery) {
+        joinClause = 'JOIN entries_fts fts ON fts.entry_id = e.id';
+        where.push('entries_fts MATCH ?');
+        params.push(ftsQuery);
+        selectSnippet = "snippet(entries_fts, 2, '<mark>', '</mark>', '…', 24) AS snippet";
+      } else {
+        const like = `%${trimmedSearch.toLowerCase()}%`;
+        where.push('(LOWER(e.title) LIKE ? OR LOWER(e.content) LIKE ?)');
+        params.push(like, like);
+      }
+    }
+
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const orderBy =
+      sort === 'created'
+        ? 'e.pinned DESC, e.created_at DESC'
+        : sort === 'title'
+          ? 'e.pinned DESC, LOWER(e.title) ASC, e.updated_at DESC'
+          : ftsQuery
+            ? 'e.pinned DESC, bm25(entries_fts), e.updated_at DESC'
+            : 'e.pinned DESC, e.updated_at DESC';
+
+    const sql = `
+      SELECT e.*, ${selectSnippet}
+      FROM entries e
+      ${joinClause}
+      ${whereSql}
+      ORDER BY ${orderBy}
+      LIMIT ? OFFSET ?
+    `;
+
+    params.push(Math.max(1, Math.min(2000, Number(limit) || 500)), Math.max(0, Number(offset) || 0));
+
+    let rows;
+    try {
+      rows = this.db.prepare(sql).all(...params);
+    } catch {
+      // Fallback to LIKE if FTS syntax fails on edge-case punctuation
+      if (trimmedSearch && ftsQuery) {
+        return this._listWithLikeFallback({ ...options, search: trimmedSearch });
+      }
+      throw new Error('Failed to query entries.');
+    }
+
+    return this._hydrateEntries(rows);
+  }
+
+  _listWithLikeFallback(options) {
+    const prevFts = this.ftsAvailable;
+    this.ftsAvailable = false;
+    try {
+      return this.listEntries(options);
+    } finally {
+      this.ftsAvailable = prevFts;
+    }
+  }
+
+  getEntry(idOrSlug) {
+    const row = this.db
+      .prepare('SELECT *, NULL AS snippet FROM entries WHERE id = ? OR slug = ? LIMIT 1')
+      .get(idOrSlug, idOrSlug);
+    if (!row) return null;
+    return this._hydrateEntries([row])[0];
+  }
+
+  createEntry(input) {
+    const normalized = normalizeEntryInput(input);
+    const errMsg = validateEntryFields(normalized);
+    if (errMsg) {
+      throw Object.assign(new Error(errMsg), { statusCode: 400 });
+    }
+
+    const id = input.id || crypto.randomUUID();
+    const nowIso = input.createdAt || new Date().toISOString();
+    const updatedIso = input.updatedAt || nowIso;
+    const publishedIso =
+      input.publishedAt !== undefined
+        ? input.publishedAt
+        : normalized.visibility === 'public'
+          ? nowIso
+          : null;
+
+    const stats = computeStats(normalized.content);
+
+    return this._inTransaction(() => {
+      const taken = this._takenSlugs();
+      const slugSource =
+        normalized.slug || normalized.title || normalized.content.slice(0, 48);
+      const slug = makeUniqueSlug(slugSource, taken, normalized.noteKind || normalized.type);
+
+      this.db
+        .prepare(
+          `INSERT INTO entries (
+            id, slug, type, note_kind, visibility, status, pinned,
+            title, content, excerpt, word_count, reading_minutes,
+            created_at, updated_at, published_at, trashed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          id,
+          slug,
+          normalized.type,
+          normalized.noteKind,
+          normalized.visibility,
+          normalized.status,
+          normalized.pinned ? 1 : 0,
+          normalized.title,
+          normalized.content,
+          stats.excerpt,
+          stats.words,
+          stats.readingMinutes,
+          nowIso,
+          updatedIso,
+          publishedIso,
+          normalized.status === 'trashed' ? updatedIso : null
+        );
+
+      this._syncTagsForEntry(id, normalized.tags);
+      this._syncFtsForEntry(id, normalized.title, normalized.content, normalized.tags);
+      return this.getEntry(id);
+    });
+  }
+
+  updateEntry(id, patch, { saveRevision = true } = {}) {
+    const existing = this.getEntry(id);
+    if (!existing) {
+      throw Object.assign(new Error('Entry not found.'), { statusCode: 404 });
+    }
+
+    const normalized = normalizeEntryInput(patch, existing);
+    const errMsg = validateEntryFields(normalized);
+    if (errMsg) {
+      throw Object.assign(new Error(errMsg), { statusCode: 400 });
+    }
+
+    const nowIso = new Date().toISOString();
+    const stats = computeStats(normalized.content);
+
+    const contentChanged =
+      existing.title !== normalized.title || existing.content !== normalized.content;
+
+    return this._inTransaction(() => {
+      if (saveRevision && contentChanged && (existing.title || existing.content)) {
+        this.db
+          .prepare(
+            `INSERT INTO entry_revisions (entry_id, title, content, tags_json, saved_at)
+             VALUES (?, ?, ?, ?, ?)`
+          )
+          .run(
+            existing.id,
+            existing.title,
+            existing.content,
+            JSON.stringify(existing.tags || []),
+            existing.updatedAt || nowIso
+          );
+
+        // Trim older revisions beyond MAX_REVISIONS_PER_ENTRY
+        this.db
+          .prepare(
+            `DELETE FROM entry_revisions
+             WHERE entry_id = ?
+               AND id NOT IN (
+                 SELECT id FROM entry_revisions WHERE entry_id = ? ORDER BY id DESC LIMIT ?
+               )`
+          )
+          .run(existing.id, existing.id, MAX_REVISIONS_PER_ENTRY);
+      }
+
+      const taken = this._takenSlugs(existing.id);
+      const slug =
+        patch.slug !== undefined && String(patch.slug).trim()
+          ? makeUniqueSlug(patch.slug, taken, normalized.noteKind || normalized.type)
+          : existing.slug;
+
+      const publishedAt =
+        normalized.visibility === 'public'
+          ? existing.publishedAt || nowIso
+          : existing.publishedAt;
+
+      const trashedAt =
+        normalized.status === 'trashed'
+          ? existing.trashedAt || nowIso
+          : null;
+
+      this.db
+        .prepare(
+          `UPDATE entries SET
+             slug = ?,
+             type = ?,
+             note_kind = ?,
+             visibility = ?,
+             status = ?,
+             pinned = ?,
+             title = ?,
+             content = ?,
+             excerpt = ?,
+             word_count = ?,
+             reading_minutes = ?,
+             updated_at = ?,
+             published_at = ?,
+             trashed_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          slug,
+          normalized.type,
+          normalized.noteKind,
+          normalized.visibility,
+          normalized.status,
+          normalized.pinned ? 1 : 0,
+          normalized.title,
+          normalized.content,
+          stats.excerpt,
+          stats.words,
+          stats.readingMinutes,
+          nowIso,
+          publishedAt,
+          trashedAt,
+          existing.id
+        );
+
+      this._syncTagsForEntry(existing.id, normalized.tags);
+      this._syncFtsForEntry(existing.id, normalized.title, normalized.content, normalized.tags);
+      return this.getEntry(existing.id);
+    });
+  }
+
+  trashEntry(id) {
+    return this.updateEntry(id, { status: 'trashed', pinned: false }, { saveRevision: false });
+  }
+
+  restoreEntry(id) {
+    return this.updateEntry(id, { status: 'active' }, { saveRevision: false });
+  }
+
+  deleteEntryPermanently(id) {
+    return this._inTransaction(() => {
+      if (this.ftsAvailable) {
+        this.db.prepare('DELETE FROM entries_fts WHERE entry_id = ?').run(id);
+      }
+      const res = this.db.prepare('DELETE FROM entries WHERE id = ?').run(id);
+      if (!res.changes) {
+        throw Object.assign(new Error('Entry not found.'), { statusCode: 404 });
+      }
+      this._pruneUnusedTags();
+      return { ok: true };
+    });
+  }
+
+  emptyTrash() {
+    return this._inTransaction(() => {
+      const trashed = this.db.prepare("SELECT id FROM entries WHERE status = 'trashed'").all();
+      if (this.ftsAvailable) {
+        for (const row of trashed) {
+          this.db.prepare('DELETE FROM entries_fts WHERE entry_id = ?').run(row.id);
+        }
+      }
+      const res = this.db.prepare("DELETE FROM entries WHERE status = 'trashed'").run();
+      this._pruneUnusedTags();
+      return { deletedCount: Number(res.changes || 0) };
+    });
+  }
+
+  _pruneUnusedTags() {
+    this.db.exec('DELETE FROM tags WHERE id NOT IN (SELECT DISTINCT tag_id FROM entry_tags)');
+  }
+
+  listRevisions(entryId) {
+    return this.db
+      .prepare(
+        `SELECT id, entry_id AS entryId, title, content, tags_json AS tagsJson, saved_at AS savedAt
+         FROM entry_revisions
+         WHERE entry_id = ?
+         ORDER BY id DESC`
+      )
+      .all(entryId)
+      .map((r) => ({
+        id: Number(r.id),
+        entryId: r.entryId,
+        title: r.title,
+        content: r.content,
+        tags: JSON.parse(r.tagsJson || '[]'),
+        savedAt: r.savedAt,
+      }));
+  }
+
+  restoreRevision(entryId, revisionId) {
+    const rev = this.db
+      .prepare('SELECT * FROM entry_revisions WHERE id = ? AND entry_id = ?')
+      .get(revisionId, entryId);
+    if (!rev) {
+      throw Object.assign(new Error('Revision not found.'), { statusCode: 404 });
+    }
+    return this.updateEntry(
+      entryId,
+      {
+        title: rev.title,
+        content: rev.content,
+        tags: JSON.parse(rev.tags_json || '[]'),
+      },
+      { saveRevision: true }
+    );
+  }
+
+  listTags({ includePrivate = true, status = 'active' } = {}) {
+    const where = ['e.status = ?'];
+    const params = [status];
+    if (!includePrivate) {
+      where.push("e.visibility = 'public'");
+    }
+    return this.db
+      .prepare(
+        `SELECT t.name, COUNT(*) AS count
+         FROM tags t
+         JOIN entry_tags et ON et.tag_id = t.id
+         JOIN entries e ON e.id = et.entry_id
+         WHERE ${where.join(' AND ')}
+         GROUP BY t.id, t.name
+         ORDER BY count DESC, t.name ASC`
+      )
+      .all(...params)
+      .map((r) => ({ name: r.name, count: Number(r.count) }));
+  }
+
+  getCounts() {
+    const row = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total,
+           SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS allActive,
+           SUM(CASE WHEN status = 'active' AND type = 'blog' THEN 1 ELSE 0 END) AS blogs,
+           SUM(CASE WHEN status = 'active' AND type = 'note' THEN 1 ELSE 0 END) AS notes,
+           SUM(CASE WHEN status = 'active' AND type = 'note' AND (note_kind = 'thought' OR note_kind IS NULL) THEN 1 ELSE 0 END) AS thoughts,
+           SUM(CASE WHEN status = 'active' AND type = 'note' AND note_kind = 'idea' THEN 1 ELSE 0 END) AS ideas,
+           SUM(CASE WHEN status = 'active' AND type = 'note' AND note_kind = 'dream' THEN 1 ELSE 0 END) AS dreams,
+           SUM(CASE WHEN status = 'active' AND visibility = 'private' THEN 1 ELSE 0 END) AS privateCount,
+           SUM(CASE WHEN status = 'active' AND visibility = 'public' THEN 1 ELSE 0 END) AS publicCount,
+           SUM(CASE WHEN status = 'active' AND pinned = 1 THEN 1 ELSE 0 END) AS pinnedCount,
+           SUM(CASE WHEN status = 'archived' THEN 1 ELSE 0 END) AS archivedCount,
+           SUM(CASE WHEN status = 'trashed' THEN 1 ELSE 0 END) AS trashedCount
+         FROM entries`
+      )
+      .get();
+
+    return {
+      total: Number(row.total || 0),
+      allActive: Number(row.allActive || 0),
+      blogs: Number(row.blogs || 0),
+      notes: Number(row.notes || 0),
+      thoughts: Number(row.thoughts || 0),
+      ideas: Number(row.ideas || 0),
+      dreams: Number(row.dreams || 0),
+      privateCount: Number(row.privateCount || 0),
+      publicCount: Number(row.publicCount || 0),
+      pinnedCount: Number(row.pinnedCount || 0),
+      archivedCount: Number(row.archivedCount || 0),
+      trashedCount: Number(row.trashedCount || 0),
+    };
+  }
+
+  registerAttachment({ id, filename, mimeType, byteSize, sha256, relativePath }) {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO attachments (id, filename, mime_type, byte_size, sha256, relative_path, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, filename, mimeType, byteSize, sha256, relativePath, now);
+    return { id, filename, mimeType, byteSize, sha256, relativePath, createdAt: now };
+  }
+
+  findAttachmentBySha(sha256) {
+    return this.db
+      .prepare(
+        `SELECT id, filename, mime_type AS mimeType, byte_size AS byteSize, sha256, relative_path AS relativePath, created_at AS createdAt
+         FROM attachments WHERE sha256 = ? LIMIT 1`
+      )
+      .get(sha256);
+  }
+
+  getAttachment(id) {
+    return this.db
+      .prepare(
+        `SELECT id, filename, mime_type AS mimeType, byte_size AS byteSize, sha256, relative_path AS relativePath, created_at AS createdAt
+         FROM attachments WHERE id = ? LIMIT 1`
+      )
+      .get(id);
+  }
+
+  importLegacyV1Data({ config, posts }) {
+    let imported = 0;
+    this._inTransaction(() => {
+      if (config && typeof config === 'object') {
+        if (config.site && typeof config.site === 'object') {
+          this.setSiteProfile(config.site);
+        }
+        if (config.passwordHash && !this.getSetting('auth.passwordHash')) {
+          this.setSetting('auth.passwordHash', config.passwordHash);
+        }
+      }
+
+      if (Array.isArray(posts)) {
+        for (const raw of posts) {
+          if (!raw || typeof raw !== 'object') continue;
+          const existing = raw.id ? this.getEntry(raw.id) : null;
+          if (existing) continue;
+
+          const stats = computeStats(raw.content || '');
+          const taken = this._takenSlugs();
+          const slug = makeUniqueSlug(
+            raw.slug || raw.title || (raw.content || '').slice(0, 48),
+            taken,
+            raw.noteKind || raw.type || 'entry'
+          );
+          const id = raw.id || crypto.randomUUID();
+          const type = raw.type === 'note' ? 'note' : 'blog';
+          const noteKind =
+            type === 'note'
+              ? ['thought', 'idea', 'dream'].includes(raw.noteKind)
+                ? raw.noteKind
+                : 'thought'
+              : null;
+          const visibility = raw.visibility === 'public' ? 'public' : 'private';
+          const createdAt = raw.createdAt || new Date().toISOString();
+          const updatedAt = raw.updatedAt || createdAt;
+          const tags = Array.isArray(raw.tags) ? raw.tags : [];
+
+          this.db
+            .prepare(
+              `INSERT INTO entries (
+                id, slug, type, note_kind, visibility, status, pinned,
+                title, content, excerpt, word_count, reading_minutes,
+                created_at, updated_at, published_at, trashed_at
+              ) VALUES (?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+            )
+            .run(
+              id,
+              slug,
+              type,
+              noteKind,
+              visibility,
+              String(raw.title || ''),
+              String(raw.content || ''),
+              stats.excerpt,
+              stats.words,
+              stats.readingMinutes,
+              createdAt,
+              updatedAt,
+              raw.publishedAt || (visibility === 'public' ? createdAt : null)
+            );
+
+          this._syncTagsForEntry(id, tags);
+          this._syncFtsForEntry(id, String(raw.title || ''), String(raw.content || ''), tags);
+          imported += 1;
+        }
+      }
+    });
+    return imported;
+  }
+
+  importBackupBundle(rawInput) {
+    const bundle = Array.isArray(rawInput) ? { posts: rawInput } : rawInput;
+    if (!bundle || typeof bundle !== 'object' || !Array.isArray(bundle.posts)) {
+      throw Object.assign(new Error('Invalid backup archive format.'), { statusCode: 400 });
+    }
+    let added = 0;
+    let skipped = 0;
+    this._inTransaction(() => {
+      if (bundle.site && typeof bundle.site === 'object') {
+        this.setSiteProfile(bundle.site);
+      }
+      for (const raw of bundle.posts) {
+        if (!raw || typeof raw !== 'object') continue;
+        const exists = raw.id ? this.getEntry(raw.id) : null;
+        if (exists) {
+          skipped += 1;
+          continue;
+        }
+        this.createEntry({
+          id: raw.id,
+          slug: raw.slug,
+          type: raw.type,
+          noteKind: raw.noteKind,
+          visibility: raw.visibility,
+          status: raw.status || 'active',
+          pinned: raw.pinned,
+          title: raw.title,
+          content: raw.content,
+          tags: raw.tags,
+          createdAt: raw.createdAt,
+          updatedAt: raw.updatedAt,
+          publishedAt: raw.publishedAt,
+        });
+        added += 1;
+      }
+    });
+    return { added, skipped };
+  }
+
+  backupTo(destPath) {
+    const safePath = destPath.replace(/'/g, "''");
+    if (fs.existsSync(destPath)) {
+      fs.unlinkSync(destPath);
+    }
+    this.db.exec(`VACUUM INTO '${safePath}'`);
+  }
+}
+
+module.exports = { JournalDatabase };

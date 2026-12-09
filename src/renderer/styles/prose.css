@@ -1,0 +1,189 @@
+.prose {
+  font-family: var(--font-serif);
+  font-size: 1.15rem;
+  line-height: 1.8;
+  color: var(--ink);
+}
+
+.prose > *:first-child {
+  margin-top: 0;
+}
+
+.prose p {
+  margin: 0 0 1.2em;
+}
+
+.prose h1,
+.prose h2,
+.prose h3,
+.prose h4 {
+  font-family: var(--font-serif);
+  font-weight: 600;
+  line-height: 1.28;
+  margin: 1.65em 0 0.6em;
+  letter-spacing: -0.015em;
+}
+
+.prose h1 {
+  font-size: 1.85rem;
+}
+
+.prose h2 {
+  font-size: 1.48rem;
+}
+
+.prose h3 {
+  font-size: 1.24rem;
+}
+
+.prose a {
+  color: var(--accent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+
+.prose blockquote {
+  margin: 1.35em 0;
+  padding: 4px 0 4px 18px;
+  border-left: 3px solid var(--accent);
+  color: var(--ink-secondary);
+  font-style: italic;
+}
+
+.prose ul,
+.prose ol {
+  margin: 0 0 1.2em;
+  padding-left: 1.45em;
+}
+
+.prose li {
+  margin-bottom: 0.35em;
+}
+
+.prose li input[type='checkbox'] {
+  margin-right: 7px;
+  accent-color: var(--accent);
+}
+
+.prose code {
+  font-family: var(--font-mono);
+  font-size: 0.82em;
+  background: var(--bg-subtle);
+  padding: 2px 5px;
+  border-radius: 4px;
+}
+
+.prose .code-block-wrap {
+  position: relative;
+  margin: 1.3em 0;
+}
+
+.prose .code-copy-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--ink-muted);
+  border-radius: 5px;
+  padding: 2px 8px;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  opacity: 0.85;
+}
+
+.prose .code-copy-btn:hover {
+  color: var(--ink);
+  opacity: 1;
+}
+
+.prose pre {
+  margin: 0;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  overflow-x: auto;
+}
+
+.prose pre code {
+  background: none;
+  padding: 0;
+  font-size: 0.84rem;
+  line-height: 1.58;
+}
+
+.prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1.4em 0;
+  font-family: var(--font-sans);
+  font-size: 0.88rem;
+}
+
+.prose th,
+.prose td {
+  border: 1px solid var(--border);
+  padding: 8px 11px;
+  text-align: left;
+}
+
+.prose th {
+  background: var(--bg-subtle);
+  font-weight: 600;
+}
+
+.prose img {
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  margin: 1em 0;
+  display: block;
+}
+
+.prose hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 2em auto;
+  width: 40%;
+}
+
+/* TipTap Live Markdown Surface */
+.tiptap-surface p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  color: var(--ink-muted);
+  pointer-events: none;
+  height: 0;
+  font-style: italic;
+}
+
+.tiptap-surface ul[data-type='taskList'] {
+  list-style: none;
+  padding-left: 0;
+}
+
+.tiptap-surface ul[data-type='taskList'] li {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+
+.tiptap-surface ul[data-type='taskList'] li > label {
+  flex: 0 0 auto;
+  margin-top: 5px;
+  user-select: none;
+}
+
+.tiptap-surface ul[data-type='taskList'] li > div {
+  flex: 1 1 auto;
+}
+
+.tiptap-surface ul[data-type='taskList'] li > div > p {
+  margin: 0 0 0.35em;
+}
+
+.tiptap-surface img.ProseMirror-selectednode {
+  outline: 2px solid var(--accent);
+}
