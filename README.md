@@ -1,4 +1,4 @@
-# Anil Mittal Journal — Minimalist Offline Desktop Studio
+#Journal — Minimalist Offline Desktop Studio
 
 A self-contained, air-gapped Windows desktop journal & personal publishing studio built on **Electron**, **TipTap Live Markdown**, and **local SQLite (WAL + FTS5)** with zero external network dependencies.
 
